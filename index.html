@@ -37,6 +37,11 @@ h1{font-size:18px;margin:0}.sub{font-size:13px;color:var(--mu)}
 input[type=range]{accent-color:#a855f7;width:100%}
 summary{cursor:pointer;font-weight:600;font-size:14px;color:#4338ca}
 b.v{color:#7c3aed}
+.ln{padding:10px 12px;border-bottom:1px solid #f0edfa;display:flex;flex-direction:column;gap:6px}
+.ln .inp{min-height:36px;font-size:14px}.ln .t{width:128px}.ln .zh{color:#6b6890;font-size:13px}
+.ln .top{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--mu)}
+.sm{min-height:32px!important;padding:4px 11px!important;font-size:12.5px!important;border-radius:9px!important}
+.banner{background:#fff7ed;border:1px solid #fed7aa;color:#9a3412;border-radius:12px;padding:10px 14px;font-size:14px}
 pre{font:11.5px ui-monospace,Menlo,monospace;color:var(--mu);background:#fbfaff;border:1px solid var(--ln);border-radius:12px;padding:12px;max-height:200px;overflow:auto;white-space:pre-wrap;margin:0}
 </style>
 </head>
@@ -73,6 +78,7 @@ pre{font:11.5px ui-monospace,Menlo,monospace;color:var(--mu);background:#fbfaff;
         <div><label class="sub">សំឡេងខ្មែរ៖ <b id="kv" class="v">300%</b></label><input id="kvol" type="range" min="100" max="600" step="50" value="300" oninput="$('kv').textContent=this.value+'%'"></div>
         <div>
           <label class="sub"><input id="detect" type="checkbox" checked> រកសំឡេងប្រុស/ស្រី ស្វ័យប្រវត្តិ</label><br>
+          <label class="sub"><input id="review" type="checkbox" checked> ឈប់ឱ្យខ្ញុំពិនិត្យ/កែអត្ថបទ មុនបង្កើតសំឡេង</label><br>
           <label class="sub"><input id="redo" type="checkbox"> ធ្វើឡើងវិញ (សរសេរជាន់លើលទ្ធផលចាស់)</label>
         </div>
       </div></details>
@@ -85,8 +91,30 @@ pre{font:11.5px ui-monospace,Menlo,monospace;color:var(--mu);background:#fbfaff;
     <div id="chips" class="chips"></div>
     <div class="bar"><div id="bar"></div></div>
     <div id="msg" class="sub"></div>
+    <div id="banner" class="banner hidden">⏸ អត្ថបទដើម និងអត្ថបទខ្មែរបានរួចហើយ — សូមពិនិត្យក្នុងប្រអប់ «📝 អត្ថបទ» ខាងក្រោម ហើយចុច <b>▶ បន្តបង្កើតសំឡេង</b>។</div>
+    <div id="live" class="list hidden" style="max-height:none"></div>
     <div><button class="btn2" onclick="stopIt()">■ បញ្ឈប់</button></div>
     <pre id="log"></pre>
+  </section>
+
+  <section id="ed" class="card hidden">
+    <h2>📝 អត្ថបទ <span id="edt" class="sub"></span></h2>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn2 sm" onclick="trAll()">🌐 បកប្រែស្វ័យប្រវត្តិ (ទាំងអស់)</button>
+      <button class="btn2 sm" onclick="addLine(lines.length-1)">＋ បន្ទាត់ថ្មី</button>
+      <label class="btn2 sm">⬆ នាំចូល .srt<input type="file" class="hidden" onchange="importSrt(this.files[0]);this.value=''"></label>
+      <button class="btn2 sm" onclick="saveSrt('km','movie.km.srt')">⬇ .srt ខ្មែរ</button>
+      <button class="btn2 sm" onclick="saveSrt('zh','movie.src.srt')">⬇ .srt ដើម</button>
+    </div>
+    <div id="tp" class="hidden"><div class="bar"><div id="tb"></div></div><div id="tm" class="sub"></div></div>
+    <div id="pg" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"></div>
+    <div class="list" style="max-height:620px"><div id="lb"></div></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn2" onclick="doSave()">💾 រក្សាទុក</button>
+      <button id="bResume" class="btn hidden" onclick="resumeDub()">▶ បន្តបង្កើតសំឡេង</button>
+      <button id="bRedo" class="btn hidden" onclick="redub()">🎬 បង្កើតវីដេអូឡើងវិញពីអត្ថបទនេះ</button>
+    </div>
+    <div class="sub">កែបាន៖ ម៉ោង (00:01:23,500) · អត្ថបទដើម · អត្ថបទខ្មែរ · សំឡេងប្រុស/ស្រី ក្នុងមួយបន្ទាត់។ ពេលរក្សាទុក វានឹងបង្កើតសំឡេងឡើងវិញតាមអត្ថបទថ្មី (មិនបាច់ Whisper/បកប្រែម្តងទៀត)។</div>
   </section>
 
   <section id="res" class="card hidden">
@@ -105,6 +133,7 @@ const base=()=>$("backend").value.trim().replace(/\/$/,"");
 const api=(p,o)=>fetch(base()+p,o);
 const need=()=>{if(!base()){alert("សូមដាក់ Backend URL ជាមុន");$("cfg").open=true;return false}return true};
 const STG=[["audio","ទាញសំឡេង"],["whisper","ស្តាប់ & ចម្លងអត្ថបទ"],["translate","បកប្រែខ្មែរ"],["voices","រកប្រុស/ស្រី"],["dub","សំឡេងខ្មែរ"],["merge","ផ្សំវីដេអូ"]];
+let reviewOpened="", liveT=0, lines=[], lname="", page=0, inReview=false; const PS=40;
 let polling=false, wasRunning=false, uploading=false;
 
 function setStatus(ok,t){$("dot").className="dot "+(ok?"on":"off");$("st").textContent=t}
@@ -128,6 +157,11 @@ function render(j){
   $("prog").classList.toggle("hidden",!has);
   if(!has)return;
   const cur=STG.findIndex(s=>s[0]===j.stage_key);
+  $("banner").classList.toggle("hidden",!j.review);
+  if(j.review&&reviewOpened!==j.review){reviewOpened=j.review;openEditor(j.review,true)}
+  if(!j.review)reviewOpened="";
+  if(j.running&&j.current&&["whisper","translate"].includes(j.stage_key)&&Date.now()-liveT>10000){liveT=Date.now();live(j.current)}
+  else if(!j.running||!["whisper","translate"].includes(j.stage_key))$("live").classList.add("hidden");
   $("chips").innerHTML=STG.map((s,i)=>`<span class="chip ${j.running?(i<cur?"ok":i===cur?"act":""):"ok"}">${j.running&&i<cur?"✓ ":""}${s[1]}</span>`).join("");
   $("bar").style.width=(j.running?j.overall:100)+"%";
   const fails=Object.keys(j.failed||{}).length;
@@ -141,7 +175,7 @@ async function loadList(){
   if(!base())return;
   try{
     const j=await(await api("/api/files")).json(), done=j.files.filter(f=>f.done);
-    $("list").innerHTML=j.files.length?j.files.map(f=>`<label class="row"><input type="checkbox" class="chk" value="${esc(f.name)}" ${f.done?"":""}><span class="n">${esc(f.name)}</span><span class="sub">${f.mb} MB</span>${f.done?"<span>✅</span>":f.partial?'<span title="មានការងារធ្វើពាក់កណ្តាល — នឹងបន្ត">⏳</span>':""}</label>`).join(""):'<div class="empty">គ្មានភាពយន្តក្នុងថត movies</div>';
+    $("list").innerHTML=j.files.length?j.files.map(f=>`<label class="row"><input type="checkbox" class="chk" value="${esc(f.name)}" ${f.done?"":""}><span class="n">${esc(f.name)}</span><span class="sub">${f.mb} MB</span><button class="btn2 sm" data-ed="${esc(f.name)}" onclick="event.preventDefault();openEditor(this.dataset.ed)">📝</button>${f.done?"<span>✅</span>":f.partial?'<span title="មានការងារធ្វើពាក់កណ្តាល — នឹងបន្ត">⏳</span>':""}</label>`).join(""):'<div class="empty">គ្មានភាពយន្តក្នុងថត movies</div>';
     $("res").classList.toggle("hidden",!done.length);
     $("rl").innerHTML=done.map(f=>`<div class="row"><span class="n">${esc(f.out)}</span><a target="_blank" rel="noopener" href="${base()}/api/download/${encodeURIComponent(f.out)}">⬇ វីដេអូ</a>${f.srt?`<a target="_blank" rel="noopener" href="${base()}/api/download/${encodeURIComponent(f.name.replace(/\.[^.]+$/,"")+".km.srt")}">⬇ .srt ខ្មែរ</a>`:""}</div>`).join("");
   }catch(e){$("list").innerHTML='<div class="empty" style="color:#e11d48">ទាក់ទង backend មិនបាន</div>'}
@@ -189,7 +223,7 @@ async function go(){
     f.append("files_json",JSON.stringify(names)); f.append("lang",$("lang").value); f.append("gender",$("voice").value);
     f.append("detect",$("detect").checked?1:0); f.append("speech_rate",$("speed").value);
     f.append("khmer_volume",$("kvol").value/100); f.append("original_volume",$("orig").value/100);
-    f.append("redo",$("redo").checked?1:0);
+    f.append("redo",$("redo").checked?1:0); f.append("review",$("review").checked?1:0);
     const r=await api("/api/start",{method:"POST",body:f});
     if(!r.ok){const t=await r.text();let m=t;try{m=JSON.parse(t).detail}catch(e){}alert("កំហុស៖ "+m)}
     loadList();
@@ -197,6 +231,117 @@ async function go(){
   finally{$("go").disabled=false}
 }
 async function stopIt(){if(!need())return;try{await api("/api/stop",{method:"POST"});alert("បានសុំបញ្ឈប់ វានឹងឈប់ពេលចប់ជំហានបច្ចុប្បន្ន")}catch(e){alert("កំហុស៖ "+e.message)}}
+
+// ================= TEXT EDITOR =================
+const clock=s=>new Date(Math.max(0,s)*1000).toISOString().substr(11,12).replace(".",",");
+const sec=t=>{const m=String(t).match(/(\d+):(\d+):(\d+)[,.](\d+)/);return m?Number(m[1])*3600+Number(m[2])*60+Number(m[3])+Number("0."+m[4]):NaN};
+async function live(name){
+  try{
+    const j=await(await api("/api/lines?name="+encodeURIComponent(name)+"&tail=8")).json();
+    if(!j.total){return}
+    $("live").classList.remove("hidden");
+    $("live").innerHTML=`<div class="row sub">អត្ថបទចុងក្រោយ (សរុប ${j.total} ឃ្លា)</div>`+j.lines.map(l=>`<div class="ln"><div class="top">${clock(l.start)}</div><div class="zh">${esc(l.zh)}</div><div>${esc(l.km)||'<span class="sub">…</span>'}</div></div>`).join("");
+  }catch(e){}
+}
+async function openEditor(name,review){
+  if(!need())return;
+  try{
+    const j=await(await api("/api/lines?name="+encodeURIComponent(name))).json();
+    if(!j.total){alert("មិនទាន់មានអត្ថបទសម្រាប់រឿងនេះ។ ចុចចាប់ផ្តើមជាមុន។");return}
+    lines=j.lines; lname=name; page=0; inReview=!!review;
+    $("edt").textContent="— "+name+" ("+j.total+" ឃ្លា"+(j.edited?" · កែរួច":"")+")";
+    $("bResume").classList.toggle("hidden",!review); $("bRedo").classList.toggle("hidden",!!review);
+    $("ed").classList.remove("hidden"); renderEd(); $("ed").scrollIntoView({behavior:"smooth"});
+  }catch(e){alert("កំហុស៖ "+e.message)}
+}
+function renderEd(){
+  const pages=Math.max(1,Math.ceil(lines.length/PS)); page=Math.min(page,pages-1);
+  $("pg").innerHTML=`<button class="btn2 sm" onclick="gp(-1)">◀</button><span class="sub">ទំព័រ ${page+1}/${pages} · ${lines.length} ឃ្លា</span><button class="btn2 sm" onclick="gp(1)">▶</button>`;
+  const a=page*PS,b=Math.min(lines.length,a+PS);
+  let h="";
+  for(let i=a;i<b;i++){const l=lines[i];
+    h+=`<div class="ln"><div class="top"><b>${i+1}</b>
+      <input class="inp t" data-ts="${i}" value="${clock(l.start)}"> → <input class="inp t" data-te="${i}" value="${clock(l.end)}">
+      <select class="inp" style="width:auto" data-g="${i}"><option value="">សំឡេង៖ ស្វ័យប្រវត្តិ</option><option value="male" ${l.g==="male"?"selected":""}>ប្រុស</option><option value="female" ${l.g==="female"?"selected":""}>ស្រី</option></select></div>
+      <input class="inp zh" data-zh="${i}" value="${esc(l.zh)}" placeholder="អត្ថបទដើម">
+      <input class="inp" data-km="${i}" value="${esc(l.km)}" placeholder="អត្ថបទខ្មែរ">
+      <div style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn2 sm" data-a="add" data-i="${i}">＋ បន្ថែមក្រោយ</button><button class="btn2 sm" data-a="merge" data-i="${i}">⤵ ភ្ជាប់បន្ទាប់</button><button class="btn2 sm" data-a="del" data-i="${i}" style="color:#e11d48">🗑 លុប</button></div></div>`}
+  $("lb").innerHTML=h||'<div class="empty">គ្មានអត្ថបទ</div>';
+}
+function gp(d){page=Math.max(0,page+d);renderEd();$("ed").scrollIntoView({behavior:"smooth"})}
+$("lb").oninput=e=>{const d=e.target.dataset;if(d.zh!==undefined)lines[d.zh].zh=e.target.value;if(d.km!==undefined)lines[d.km].km=e.target.value};
+$("lb").onchange=e=>{const d=e.target.dataset,v=e.target.value;
+  if(d.g!==undefined)lines[d.g].g=v;
+  if(d.ts!==undefined||d.te!==undefined){const i=d.ts!==undefined?d.ts:d.te,t=sec(v),l=lines[i];
+    if(isNaN(t)){alert("ទម្រង់ម៉ោង៖ 00:01:23,500");renderEd();return}
+    if(d.ts!==undefined)l.start=t;else l.end=t;
+    if(l.end<=l.start){l.end=l.start+0.5}renderEd()}};
+$("lb").onclick=e=>{const b=e.target.closest("[data-a]");if(!b)return;const i=+b.dataset.i,a=b.dataset.a;
+  if(a==="del"){if(!confirm("លុបបន្ទាត់ទី "+(i+1)+"?"))return;lines.splice(i,1)}
+  else if(a==="add")addLine(i);
+  else if(a==="merge"){const n=lines[i+1];if(!n)return;const l=lines[i];l.end=n.end;l.zh=(l.zh+" "+n.zh).trim();l.km=(l.km+" "+n.km).trim();lines.splice(i+1,1)}
+  renderEd()};
+function addLine(i){const p=lines[i],st=p?p.end:0;lines.splice(i+1,0,{start:st,end:st+2,zh:"",km:"",g:p?p.g:""});page=Math.floor((i+1)/PS);renderEd()}
+async function saveLines(){
+  const f=new FormData(); f.append("name",lname); f.append("lines_json",JSON.stringify(lines));
+  const r=await api("/api/save_lines",{method:"POST",body:f});
+  if(!r.ok){const t=await r.text();let m=t;try{m=JSON.parse(t).detail}catch(e){}throw new Error(m)}
+}
+async function doSave(){try{await saveLines();alert("បានរក្សាទុក ✓")}catch(e){alert("កំហុស៖ "+e.message)}}
+async function resumeDub(){
+  try{await saveLines();await api("/api/resume",{method:"POST"});$("ed").classList.add("hidden");alert("បន្តបង្កើតសំឡេងខ្មែរ...")}
+  catch(e){alert("កំហុស៖ "+e.message)}
+}
+async function redub(){
+  try{
+    await saveLines();
+    const f=new FormData(); f.append("files_json",JSON.stringify([lname]));
+    f.append("lang",$("lang").value); f.append("gender",$("voice").value); f.append("detect",$("detect").checked?1:0);
+    f.append("speech_rate",$("speed").value); f.append("khmer_volume",$("kvol").value/100);
+    f.append("original_volume",$("orig").value/100); f.append("redo",1); f.append("review",0);
+    const r=await api("/api/start",{method:"POST",body:f});
+    if(!r.ok){const t=await r.text();let m=t;try{m=JSON.parse(t).detail}catch(e){}throw new Error(m)}
+    $("ed").classList.add("hidden");
+  }catch(e){alert("កំហុស៖ "+e.message)}
+}
+async function trAll(){
+  if(!need())return;
+  const idx=lines.map((l,i)=>i).filter(i=>lines[i].zh.trim());
+  if(!idx.length)return alert("គ្មានអត្ថបទដើមសម្រាប់បកប្រែ");
+  if(!confirm("បកប្រែ "+idx.length+" ឃ្លា ឡើងវិញ? (អត្ថបទខ្មែរដែលកែហើយនឹងត្រូវជំនួស)"))return;
+  try{
+    const f=new FormData(); f.append("texts_json",JSON.stringify(idx.map(i=>lines[i].zh)));
+    const r=await api("/api/translate",{method:"POST",body:f}); if(!r.ok)throw new Error(await r.text());
+    const {job_id}=await r.json(); $("tp").classList.remove("hidden");
+    for(;;){await sleep(2000);const j=await(await api("/api/job/"+job_id)).json();
+      $("tb").style.width=j.progress+"%";$("tm").textContent="កំពុងបកប្រែ "+j.progress+"%";
+      if(j.status==="done"){idx.forEach((i,k)=>lines[i].km=j.result[k]);renderEd();break}
+      if(j.status==="error")throw new Error(j.message)}
+    $("tp").classList.add("hidden");
+  }catch(e){$("tp").classList.add("hidden");alert("កំហុស៖ "+e.message)}
+}
+function importSrt(file){
+  if(!file)return; const r=new FileReader();
+  r.onload=()=>{
+    const txt=String(r.result), cues=[];
+    txt.replace(/^\uFEFF/,"").replace(/\r/g,"").trim().split(/\n{2,}/).forEach(b=>{
+      const l=b.split("\n"),i=l.findIndex(x=>x.includes("-->"));if(i<0)return;
+      const [a,c]=l[i].split("-->"),t=l.slice(i+1).join(" ").replace(/<[^>]+>/g,"").trim();
+      if(t)cues.push({start:sec(a),end:sec(c),t});
+    });
+    const km=/[\u1780-\u17FF]/.test(txt);
+    if(lines.length===cues.length&&lines.length)cues.forEach((c,i)=>{if(km)lines[i].km=c.t;else lines[i].zh=c.t});
+    else{lines=cues.map(c=>({start:c.start,end:c.end,zh:km?"":c.t,km:km?c.t:"",g:""}))}
+    if(!lname){alert("សូមចុច 📝 លើភាពយន្តក្នុងបញ្ជីជាមុន ទើបនាំចូលបាន");return}
+    $("ed").classList.remove("hidden");page=0;renderEd();alert("នាំចូលបាន "+cues.length+" ឃ្លា");
+  };
+  r.readAsText(file,"utf-8");
+}
+function saveSrt(field,name){
+  const t=lines.filter(l=>l[field]).map((l,i)=>`${i+1}\n${clock(l.start)} --> ${clock(l.end)}\n${l[field]}\n`).join("\n");
+  if(!t)return alert("មិនទាន់មានអក្សរ");
+  const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([t],{type:"text/plain"}));a.download=name;a.click();
+}
 start();
 </script>
 </body>
