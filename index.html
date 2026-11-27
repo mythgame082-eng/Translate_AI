@@ -64,6 +64,8 @@ pre{font:11.5px ui-monospace,Menlo,monospace;color:var(--mu);background:#fbfaff;
     <input type="file" id="vf" class="inp" accept="video/*" style="padding:9px">
     <div class="sub">ឬ ជ្រើសពីថត <b>movies</b> ក្នុង Google Drive (ល្អបំផុតសម្រាប់ឯកសារធំៗ)៖
       <button class="btn2" style="min-height:32px;padding:4px 12px" onclick="loadList()">🔄</button></div>
+    <input type="file" id="srtf" accept=".srt,.txt" class="hidden" onchange="impSrt(this)">
+    <div class="sub">📄 .srt = មាន .srt ខ្មែរស្រាប់ ចុចលើរឿង → រំលង Whisper/បកប្រែ ទៅបង្កើតសំឡេងភ្លាម។</div>
     <div id="list" class="list"><div class="empty">ចុច 🔄 ដើម្បីទាញបញ្ជី</div></div>
     <div class="g2">
       <div><label class="sub">ភាសាក្នុងភាពយន្ត</label>
@@ -175,7 +177,7 @@ async function loadList(){
   if(!base())return;
   try{
     const j=await(await api("/api/files")).json(), done=j.files.filter(f=>f.done);
-    $("list").innerHTML=j.files.length?j.files.map(f=>`<label class="row"><input type="checkbox" class="chk" value="${esc(f.name)}" ${f.done?"":""}><span class="n">${esc(f.name)}</span><span class="sub">${f.mb} MB</span><button class="btn2 sm" data-ed="${esc(f.name)}" onclick="event.preventDefault();openEditor(this.dataset.ed)">📝</button>${f.done?"<span>✅</span>":f.partial?'<span title="មានការងារធ្វើពាក់កណ្តាល — នឹងបន្ត">⏳</span>':""}</label>`).join(""):'<div class="empty">គ្មានភាពយន្តក្នុងថត movies</div>';
+    $("list").innerHTML=j.files.length?j.files.map(f=>`<label class="row"><input type="checkbox" class="chk" value="${esc(f.name)}" ${f.done?"":""}><span class="n">${esc(f.name)}</span><span class="sub">${f.mb} MB</span><button class="btn2 sm" data-ed="${esc(f.name)}" onclick="event.preventDefault();openEditor(this.dataset.ed)">📝</button><button class="btn2 sm" title="នាំចូល .srt ខ្មែរដែលមានស្រាប់" data-imp="${esc(f.name)}" onclick="event.preventDefault();pickSrt(this.dataset.imp)">📄 .srt</button>${f.done?"<span>✅</span>":f.partial?'<span title="មានការងារធ្វើពាក់កណ្តាល — នឹងបន្ត">⏳</span>':""}</label>`).join(""):'<div class="empty">គ្មានភាពយន្តក្នុងថត movies</div>';
     $("res").classList.toggle("hidden",!done.length);
     $("rl").innerHTML=done.map(f=>`<div class="row"><span class="n">${esc(f.out)}</span><a target="_blank" rel="noopener" href="${base()}/api/download/${encodeURIComponent(f.out)}">⬇ វីដេអូ</a>${f.srt?`<a target="_blank" rel="noopener" href="${base()}/api/download/${encodeURIComponent(f.name.replace(/\.[^.]+$/,"")+".km.srt")}">⬇ .srt ខ្មែរ</a>`:""}</div>`).join("");
   }catch(e){$("list").innerHTML='<div class="empty" style="color:#e11d48">ទាក់ទង backend មិនបាន</div>'}
@@ -231,6 +233,22 @@ async function go(){
   finally{$("go").disabled=false}
 }
 async function stopIt(){if(!need())return;try{await api("/api/stop",{method:"POST"});alert("បានសុំបញ្ឈប់ វានឹងឈប់ពេលចប់ជំហានបច្ចុប្បន្ន")}catch(e){alert("កំហុស៖ "+e.message)}}
+
+// ===== import existing Khmer .srt =====
+let srtTarget="";
+function pickSrt(name){if(!need())return;srtTarget=name;$("srtf").click()}
+async function impSrt(inp){
+  const file=inp.files[0]; inp.value=""; if(!file||!srtTarget)return;
+  try{
+    const f=new FormData(); f.append("name",srtTarget); f.append("srt",file,file.name);
+    const r=await api("/api/import_srt",{method:"POST",body:f});
+    if(!r.ok){const t=await r.text();let m=t;try{m=JSON.parse(t).detail}catch(e){}throw new Error(m)}
+    const j=await r.json(), nm=srtTarget;
+    await loadList();
+    document.querySelectorAll(".chk").forEach(c=>{if(c.value===nm)c.checked=true});
+    alert("នាំចូលបាន "+j.imported+" ឃ្លា (ដល់ម៉ោង "+clock(j.last).slice(0,8)+") ✓\nឥឡូវចុច ✨ ចាប់ផ្តើម — វានឹងរំលង Whisper និងបកប្រែ ទៅបង្កើតសំឡេងភ្លាម។");
+  }catch(e){alert("កំហុស៖ "+e.message)}
+}
 
 // ================= TEXT EDITOR =================
 const clock=s=>new Date(Math.max(0,s)*1000).toISOString().substr(11,12).replace(".",",");
