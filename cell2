@@ -1,55 +1,87 @@
-# ===== COLAB CELL 2: backend (single movie + BATCH many movies) =====
-import os, re, json, wave, uuid, asyncio, shutil, subprocess, threading, time, urllib.request
-import gc, glob, socket, traceback
-import requests
+# ===== CELL 2 : Khmer Dubbing backend — ភាពយន្តវែងប៉ុន្មានម៉ោងក៏បាន + បន្តស្វ័យប្រវត្តិ =====
+import os, re, json, wave, uuid, asyncio, shutil, subprocess, threading, time
+import gc, glob, socket, traceback, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+import numpy as np, requests
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 import uvicorn, edge_tts
-import numpy as np
 
-ROOT = "/content"
-WORK = f"{ROOT}/work"
-TMP = f"{ROOT}/batch_tmp"
-SRC_DIR = "/content/drive/MyDrive/movies"
-OUT_DIR = "/content/drive/MyDrive/movies_done"
-os.makedirs(WORK, exist_ok=True)
-os.makedirs(TMP, exist_ok=True)
-RATE = 24000
+if not os.path.isdir("/content/drive/MyDrive"):
+    from google.colab import drive
+    drive.mount("/content/drive")          # ចុច Allow ក្នុង popup
+
+SRC_DIR = "/content/drive/MyDrive/movies"            # ភាពយន្តដើម
+OUT_DIR = "/content/drive/MyDrive/movies_done"       # លទ្ធផល + .srt
+WORK_ROOT = f"{OUT_DIR}/_work"                       # ទិន្នន័យបន្តពេលដាច់ (ក្នុង Drive)
+LOCAL, UP = "/content/tmp", "/content/uploads"
+for d in (SRC_DIR, OUT_DIR, WORK_ROOT, LOCAL, UP):
+    os.makedirs(d, exist_ok=True)
+
+RATE = 24000                 # sample rate សំឡេងខ្មែរ
+WIN = 1200                   # កាត់ដំណើរការជាបំណែក 20 នាទី (RAM ទាប)
 VOICES = {"male": "km-KH-PisethNeural", "female": "km-KH-SreymomNeural"}
-VIDEO_EXT = (".mp4", ".mkv", ".webm", ".mov", ".avi")
+VIDEO_EXT = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".ts")
 
 app = FastAPI()
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
-jobs = {}
 
 
-# ---------- helpers ----------
-def run_job(fn, *args):
-    jid = uuid.uuid4().hex[:10]
-    jobs[jid] = {"status": "running", "progress": 0, "message": "", "result": None}
-
-    def work():
-        try:
-            jobs[jid]["result"] = fn(jid, *args)
-            jobs[jid].update(status="done", progress=100)
-        except Exception as e:
-            jobs[jid].update(status="error", message=str(e))
-
-    threading.Thread(target=work, daemon=True).start()
-    return {"job_id": jid}
+@app.exception_handler(Exception)
+async def _any_error(request, exc):      # បង្ហាញ error ពិតក្នុងគេហទំព័រ ជំនួស "Failed to fetch"
+    traceback.print_exc()
+    return JSONResponse({"detail": f"{type(exc).__name__}: {exc}"}, status_code=500,
+                        headers={"Access-Control-Allow-Origin": "*"})
 
 
-def prog(jid, p, msg=""):
-    jobs[jid]["progress"] = round(p, 1)
-    jobs[jid]["message"] = msg
+# ---------------- state / log ----------------
+S = {"running": False, "stop": False, "total": 0, "index": 0, "current": "", "stage_key": "",
+     "stage": "", "movie_pct": 0, "overall": 0, "ok": [], "failed": {}, "log": [], "review": ""}
+RESUME = threading.Event()
+STAGES = [("audio", 3), ("whisper", 27), ("translate", 18), ("voices", 5), ("dub", 37), ("merge", 10)]
 
 
-def resolve(name):
-    p = os.path.realpath(os.path.join(ROOT, name.strip().lstrip("/")))
-    if not p.startswith(ROOT + "/") or not os.path.isfile(p):
-        raise HTTPException(404, "Video file not found in Colab: " + name)
-    return p
+class Stopped(Exception):
+    pass
+
+
+def blog(msg):
+    S["log"].append(time.strftime("%H:%M:%S ") + msg)
+    del S["log"][:-200]
+
+
+def bcheck():
+    if S["stop"]:
+        raise Stopped()
+
+
+def setp(key, frac=0.0, msg=""):
+    base, pct = 0, 0
+    for n, w in STAGES:
+        if n == key:
+            pct = base + w * min(1.0, max(0.0, frac))
+            break
+        base += w
+    if S["stage_key"] != key:
+        blog(f"[{S['current']}] {key}")
+    S["stage_key"], S["stage"], S["movie_pct"] = key, msg or key, round(pct, 1)
+    S["overall"] = round(((S["index"] - 1) + pct / 100) / max(1, S["total"]) * 100, 1)
+
+
+# ---------------- small helpers ----------------
+def jload(p, default=None):
+    try:
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def jsave(p, obj):
+    with open(p + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False)
+    os.replace(p + ".tmp", p)
 
 
 def fmt(t):
@@ -60,72 +92,51 @@ def fmt(t):
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
-def sec(t):
-    m = re.match(r"\s*(\d+):(\d+):(\d+)[,.](\d+)", t)
-    return int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3]) + float("0." + m[4]) if m else 0.0
+def write_srt(path, segs, texts):
+    parts, n = [], 0
+    for s, t in zip(segs, texts):
+        if not t:
+            continue
+        n += 1
+        parts.append(f"{n}\n{fmt(s[0])} --> {fmt(s[1])}\n{t}\n")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(parts))
 
 
-@app.get("/api/job/{jid}")
-def job(jid: str):
-    if jid not in jobs:
-        raise HTTPException(404, "job not found")
-    return jobs[jid]
+def ff(*a):
+    r = subprocess.run(["ffmpeg", "-y", "-v", "error", *a], capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError("ffmpeg: " + r.stderr[-400:])
 
 
-@app.get("/api/health")
-def health():
-    return {"ok": True}
+def safe_name(stem):
+    return re.sub(r"[^\w\-]", "_", stem)[:80] or "movie"
 
 
-# ---------- upload ----------
-@app.post("/api/upload")
-async def upload(file: UploadFile = File(...)):
-    ext = os.path.splitext(file.filename or "")[1] or ".mp4"
-    name = f"work/up_{uuid.uuid4().hex[:8]}{ext}"
-    with open(f"{ROOT}/{name}", "wb") as o:
-        while True:
-            chunk = await file.read(8 * 1024 * 1024)
-            if not chunk:
-                break
-            o.write(chunk)
-    return {"video": name}
+def done_path(fname):
+    stem = os.path.splitext(fname)[0]
+    for e in (".mp4", ".mkv"):
+        p = f"{OUT_DIR}/{stem}_km{e}"
+        if os.path.isfile(p):
+            return p
+    return None
 
 
-def _safe_id(s):
-    return re.sub(r"[^a-zA-Z0-9]", "", s)[:40] or "x"
+# ---------------- audio ----------------
+def wav_duration(wav):
+    with wave.open(wav, "rb") as w:
+        return w.getnframes() / w.getframerate()
 
 
-@app.post("/api/upload_chunk")
-async def upload_chunk(file: UploadFile = File(...), upload_id: str = Form(...), index: int = Form(...)):
-    d = f"{WORK}/chunks_{_safe_id(upload_id)}"
-    os.makedirs(d, exist_ok=True)
-    with open(f"{d}/{int(index):05d}.part", "wb") as o:
-        while True:
-            chunk = await file.read(8 * 1024 * 1024)
-            if not chunk:
-                break
-            o.write(chunk)
-    return {"ok": True}
+def read_win(wav, t0, t1, sr=16000):
+    with wave.open(wav, "rb") as w:
+        w.setpos(min(int(t0 * sr), w.getnframes()))
+        raw = w.readframes(max(0, int((t1 - t0) * sr)))
+    return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
 
-@app.post("/api/upload_done")
-async def upload_done(upload_id: str = Form(...), total: int = Form(...), ext: str = Form(".mp4")):
-    d = f"{WORK}/chunks_{_safe_id(upload_id)}"
-    ext = ext if re.fullmatch(r"\.[a-zA-Z0-9]{1,5}", ext or "") else ".mp4"
-    name = f"work/up_{uuid.uuid4().hex[:8]}{ext}"
-    with open(f"{ROOT}/{name}", "wb") as o:
-        for i in range(int(total)):
-            part = f"{d}/{i:05d}.part"
-            if not os.path.exists(part):
-                raise HTTPException(400, f"missing chunk {i}")
-            with open(part, "rb") as p:
-                shutil.copyfileobj(p, o, 8 * 1024 * 1024)
-    shutil.rmtree(d, ignore_errors=True)
-    return {"video": name}
-
-
-# ---------- audio + Whisper (low RAM, no PyAV) ----------
-_model = None  # (model, "cuda"/"cpu")
+# ---------------- Whisper ----------------
+MODEL = None
 
 
 def prepare_cuda():
@@ -141,8 +152,8 @@ def prepare_cuda():
 
 
 def get_model(cpu=False):
-    global _model
-    if _model is None or (cpu and _model[1] != "cpu"):
+    global MODEL
+    if MODEL is None or (cpu and MODEL[1] != "cpu"):
         prepare_cuda()
         from faster_whisper import WhisperModel
         gpu = False
@@ -153,72 +164,92 @@ def get_model(cpu=False):
             except Exception:
                 gpu = False
         if gpu:
-            _model = (WhisperModel("large-v3", device="cuda", compute_type="int8_float16"), "cuda")
+            MODEL = (WhisperModel("large-v3", device="cuda", compute_type="int8_float16"), "cuda")
         else:
-            _model = (WhisperModel("small", device="cpu", compute_type="int8"), "cpu")
-    return _model[0]
+            blog("⚠ មិនមាន GPU — សូមជ្រើស Runtime > T4 GPU (បើមិនដូច្នេះទេ យឺតខ្លាំង)")
+            MODEL = (WhisperModel("small", device="cpu", compute_type="int8"), "cpu")
+    return MODEL[0]
 
 
-def ff(*args):
-    subprocess.run(["ffmpeg", "-y", "-v", "error", *args], check=True)
-
-
-def make_wav(video, wav):
-    if not os.path.exists(wav) or os.path.getsize(wav) == 0:
-        ff("-i", video, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wav)
-
-
-def load_audio(path, wav=None):
-    wav = wav or f"{WORK}/{re.sub(r'[^A-Za-z0-9]', '_', path)[-80:]}.16k.wav"
-    make_wav(path, wav)
-    with wave.open(wav, "rb") as w:
-        raw = w.readframes(w.getnframes())
-    return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-
-
-def whisper_run(audio, lang, cb=None):
+def whisper_win(audio, lang):
     def go(model):
-        segs, info = model.transcribe(audio, language=(None if lang in ("", "auto") else lang),
-                                      vad_filter=True)
-        total = max(info.duration, 1)
-        out = []
-        for s in segs:
-            t = s.text.strip()
-            if not t:
-                continue
-            out.append({"start": round(s.start, 3), "end": round(s.end, 3), "text": t})
-            if cb:
-                cb(min(99, s.end / total * 100), len(out))
-        return out
+        segs, info = model.transcribe(audio, language=lang, vad_filter=True,
+                                      condition_on_previous_text=False, beam_size=5)
+        out = [(s.start, s.end, s.text.strip()) for s in segs if s.text.strip()]
+        return out, info.language
     try:
         return go(get_model())
     except Exception as e:
-        if not re.search(r"cublas|cudnn|libcu|cuda", str(e), re.I):
-            raise
-        return go(get_model(cpu=True))
+        if MODEL and MODEL[1] != "cpu" and re.search(r"cublas|cudnn|libcu|cuda", str(e), re.I):
+            return go(get_model(cpu=True))
+        raise
 
 
-def do_transcribe(jid, path, lang):
-    prog(jid, 1, "Extracting audio...")
-    audio = load_audio(path)
-    prog(jid, 2, "Loading Whisper...")
-    try:
-        segs = whisper_run(audio, lang, lambda p, n: prog(jid, p, f"{n} lines"))
-    finally:
-        del audio
-        gc.collect()
-    return [{"id": i + 1, "start": s["start"], "end": s["end"],
-             "time": f"{fmt(s['start'])} - {fmt(s['end'])}", "chinese": s["text"], "khmer": ""}
-            for i, s in enumerate(segs)]
+# ---------------- translation (Edge -> Google -> deep-translator, resumable) ----------------
+class Translator:
+    def __init__(self):
+        self.token, self.fails, self.off = None, 0, 0
+
+    def edge(self, texts):
+        if self.token is None:
+            self.token = requests.get("https://edge.microsoft.com/translate/auth", timeout=20).text.strip()
+        r = requests.post("https://api-edge.cognitive.microsofttranslator.com/translate",
+                          params={"to": "km", "api-version": "3.0"},
+                          headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"},
+                          json=[{"Text": t} for t in texts], timeout=60)
+        if r.status_code in (401, 403):
+            self.token = None
+        r.raise_for_status()
+        return [x["translations"][0]["text"] for x in r.json()]
+
+    @staticmethod
+    def google(t):
+        r = requests.get("https://translate.googleapis.com/translate_a/single",
+                         params={"client": "gtx", "sl": "auto", "tl": "km", "dt": "t", "q": t}, timeout=20)
+        r.raise_for_status()
+        return "".join(p[0] for p in r.json()[0] if p[0])
+
+    @staticmethod
+    def deep(t):
+        from deep_translator import GoogleTranslator
+        return GoogleTranslator(source="auto", target="km").translate(t)
+
+    def one(self, t):
+        for a in range(5):
+            for fn in (self.google, self.deep):
+                try:
+                    r = fn(t)
+                    if r:
+                        return r
+                except Exception:
+                    pass
+            time.sleep(min(45, 3 * 2 ** a))
+            bcheck()
+        return None
+
+    def batch(self, texts):
+        if time.time() >= self.off:
+            for _ in range(2):
+                try:
+                    out = self.edge(texts)
+                    self.fails = 0
+                    return out
+                except Exception:
+                    pass
+            self.fails += 1
+            if self.fails >= 3:
+                self.off, self.fails = time.time() + 600, 0
+                blog("Edge translate ដាច់ — ប្រើ Google 10 នាទី")
+        out = []
+        for t in texts:
+            bcheck()
+            out.append(self.one(t))
+            time.sleep(0.2)
+        return out
 
 
-@app.post("/api/transcribe")
-async def transcribe(video: str = Form(...), language: str = Form("auto")):
-    return run_job(do_transcribe, resolve(video), language)
-
-
-# ---------- male / female (pitch) ----------
-def _f0(x, sr=16000):
+# ---------------- gender / pitch ----------------
+def f0_of(x, sr=16000):
     fl, hop = int(0.04 * sr), int(0.02 * sr)
     lo, hi = int(sr / 400), int(sr / 70)
     n = 1 << (2 * fl - 1).bit_length()
@@ -238,110 +269,7 @@ def _f0(x, sr=16000):
     return float(np.median(vals)) if len(vals) >= 3 else None
 
 
-def detect_genders(audio, segs, cb=None):
-    sr, out = 16000, []
-    for i, (a, b) in enumerate(segs):
-        a, b = int(float(a) * sr), int(float(b) * sr)
-        b = min(b, a + 4 * sr)
-        f0 = _f0(audio[a:b]) if b > a else None
-        out.append("" if f0 is None else ("male" if f0 < 165 else "female"))
-        if cb and i % 20 == 0:
-            cb(i / max(1, len(segs)) * 100)
-    return out
-
-
-def do_detect(jid, path, segs):
-    prog(jid, 1, "Loading audio...")
-    audio = load_audio(path)
-    try:
-        return detect_genders(audio, segs, lambda p: prog(jid, p, f"{int(p)}%"))
-    finally:
-        del audio
-        gc.collect()
-
-
-@app.post("/api/detect_gender")
-async def detect_gender(video: str = Form(...), segs_json: str = Form(...)):
-    return run_job(do_detect, resolve(video), json.loads(segs_json))
-
-
-# ---------- translation (Edge first, Google fallback) ----------
-def _tr_edge(texts, token):
-    r = requests.post("https://api-edge.cognitive.microsofttranslator.com/translate",
-                      params={"to": "km", "api-version": "3.0"},
-                      headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
-                      json=[{"Text": t} for t in texts], timeout=60)
-    r.raise_for_status()
-    return [x["translations"][0]["text"] for x in r.json()]
-
-
-def _tr_google(texts):
-    out = []
-    for t in texts:
-        r = requests.get("https://translate.googleapis.com/translate_a/single",
-                         params={"client": "gtx", "sl": "auto", "tl": "km", "dt": "t", "q": t}, timeout=20)
-        r.raise_for_status()
-        out.append("".join(p[0] for p in r.json()[0] if p[0]))
-        time.sleep(0.3)
-    return out
-
-
-def translate_texts(texts, cb=None):
-    texts = [re.sub(r"\s+", " ", t).strip() or "." for t in texts]
-    out, B, token, last_err = [], 40, None, ""
-    for i in range(0, len(texts), B):
-        part, res = texts[i:i + B], None
-        for attempt in range(3):
-            try:
-                if token is None:
-                    token = requests.get("https://edge.microsoft.com/translate/auth", timeout=20).text
-                res = _tr_edge(part, token)
-                break
-            except Exception as e:
-                last_err, token = "Edge: " + str(e), None
-                time.sleep(2 * (attempt + 1))
-        if res is None:
-            try:
-                res = _tr_google(part)
-            except Exception as e:
-                raise RuntimeError("Translate failed. " + last_err + " | Google: " + str(e))
-        out += res
-        if cb:
-            cb(len(out), len(texts))
-    return out
-
-
-def do_translate(jid, texts):
-    return translate_texts(texts, lambda d, t: prog(jid, d / t * 100, f"{d}/{t}"))
-
-
-@app.post("/api/translate")
-async def translate(texts_json: str = Form(...)):
-    return run_job(do_translate, json.loads(texts_json))
-
-
-# ---------- voice preview ----------
-@app.post("/api/tts-preview")
-async def tts_preview(text: str = Form(...), gender: str = Form("female"), speech_rate: int = Form(15)):
-    p = f"{WORK}/prev_{uuid.uuid4().hex[:6]}.mp3"
-    r = max(-20, min(60, speech_rate))
-    await edge_tts.Communicate(text, VOICES.get(gender, VOICES["female"]), rate=f"{r:+d}%").save(p)
-    return FileResponse(p, media_type="audio/mpeg")
-
-
-# ---------- dubbing core (used by single + batch) ----------
-def decode(src, dst, tempo=1.0):
-    a = ["-i", src, "-ac", "1", "-ar", str(RATE)]
-    if tempo > 1.01:
-        a += ["-filter:a", f"atempo={tempo:.3f}"]
-    ff(*a, "-sample_fmt", "s16", dst)
-
-
-def pcm(p):
-    with wave.open(p, "rb") as w:
-        return w.readframes(w.getnframes())
-
-
+# ---------------- TTS + dubbing one chunk ----------------
 async def synth(items, d, rate, cb):
     sem, n = asyncio.Semaphore(6), 0
 
@@ -349,324 +277,597 @@ async def synth(items, d, rate, cb):
         nonlocal n
         f = f"{d}/c{i:05d}.mp3"
         async with sem:
-            for k in range(4):
-                if os.path.exists(f) and os.path.getsize(f) > 0:
-                    break
+            for k in range(5):
+                if S["stop"]:
+                    return
                 try:
-                    await edge_tts.Communicate(it["text"], it["voice"], rate=f"{rate:+d}%").save(f)
+                    kw = {"pitch": f"{it['pitch']:+d}Hz"} if it["pitch"] and k < 2 else {}
+                    await edge_tts.Communicate(it["text"], it["voice"], rate=f"{rate:+d}%", **kw).save(f)
+                    if os.path.getsize(f) > 0:
+                        break
                 except Exception:
                     if os.path.exists(f):
                         os.remove(f)
-                    await asyncio.sleep(1.5 * (k + 1))
+                    await asyncio.sleep(1.2 * (k + 1))
         n += 1
         if n % 20 == 0 or n == len(items):
-            cb(n / len(items) * 50, f"Voice {n}/{len(items)}")
+            cb(n)
 
     await asyncio.gather(*(one(i, it) for i, it in enumerate(items)))
 
 
-def dub_core(path, items, out_base, orig, rate, kvol, cb):
-    """items: [{start,end,text,voice}] -> returns output file path (.mp4, or .mp3 for audio input)."""
-    items = sorted(items, key=lambda x: x["start"])
-    if not items:
-        raise ValueError("No Khmer text to dub")
-    d = f"{TMP}/dub_{uuid.uuid4().hex[:6]}"
+def decode(mp3, tempo=1.0):
+    cmd = ["ffmpeg", "-v", "error", "-i", mp3, "-ac", "1", "-ar", str(RATE)]
+    if tempo > 1.01:
+        cmd += ["-filter:a", f"atempo={tempo:.3f}"]
+    r = subprocess.run(cmd + ["-f", "s16le", "-"], capture_output=True)
+    if r.returncode or not r.stdout:
+        return np.zeros(0, np.float32)
+    return np.frombuffer(r.stdout, dtype=np.int16).astype(np.float32)
+
+
+def dub_chunk(k, items, wavp, carryp, carry, rate, cb):
+    d = f"{LOCAL}/tts_{uuid.uuid4().hex[:6]}"
     os.makedirs(d, exist_ok=True)
     try:
-        asyncio.run(synth(items, d, rate, cb))
-        tmp = f"{d}/t.wav"
-        track = np.zeros(int((items[-1]["end"] + 15) * RATE), dtype=np.int32)
-        for i, it in enumerate(items):
-            mp3 = f"{d}/c{i:05d}.mp3"
-            if not os.path.exists(mp3) or os.path.getsize(mp3) == 0:
-                continue
-            st = int(it["start"] * RATE)
+        if items:
+            asyncio.run(synth(items, d, rate, cb))
+        bcheck()
+        t0, L = k * WIN, (WIN + 90) * RATE
+        track = np.zeros(L, dtype=np.float32)
+        if carry is not None and len(carry):
+            track[:min(L, len(carry))] += carry[:L]
+
+        def render(i):
+            it, f = items[i], f"{d}/c{i:05d}.mp3"
+            if not os.path.exists(f) or os.path.getsize(f) == 0:
+                return None
+            b = decode(f)
+            if not len(b):
+                return None
             nxt = items[i + 1]["start"] if i + 1 < len(items) else it["end"] + 3
-            slot = max(0.6, nxt - it["start"] + 0.3)
-            decode(mp3, tmp)
-            b = np.frombuffer(pcm(tmp), dtype=np.int16)
-            dur = len(b) / RATE
+            slot, dur = max(0.6, nxt - it["start"] + 0.3), len(b) / RATE
             if dur > slot:
-                decode(mp3, tmp, min(2.0, dur / slot))
-                b = np.frombuffer(pcm(tmp), dtype=np.int16)
-            if st + len(b) > len(track):
-                track = np.pad(track, (0, st + len(b) - len(track)))
-            track[st:st + len(b)] += b
-            if i % 25 == 0:
-                cb(50 + i / len(items) * 40, f"Building track {i + 1}/{len(items)}")
-        wav = f"{d}/dub.wav"
-        with wave.open(wav, "wb") as o:
+                b2 = decode(f, min(2.0, dur / slot))
+                if len(b2):
+                    b = b2
+            return b
+
+        with ThreadPoolExecutor(4) as ex:
+            arrs = list(ex.map(render, range(len(items))))
+        for it, b in zip(items, arrs):
+            if b is None:
+                continue
+            st = max(0, int((it["start"] - t0) * RATE))
+            e = min(st + len(b), L)
+            track[st:e] += b[:e - st]
+        main, tail = track[:WIN * RATE], track[WIN * RATE:]
+        nz = np.nonzero(np.abs(tail) > 0.5)[0]
+        np.save(carryp, tail[:nz[-1] + 1].copy() if len(nz) else np.zeros(0, np.float32))
+        with wave.open(wavp + ".tmp", "wb") as o:
             o.setnchannels(1)
             o.setsampwidth(2)
             o.setframerate(RATE)
-            o.writeframes(np.clip(track, -32768, 32767).astype(np.int16).tobytes())
-        del track
-        gc.collect()
-
-        dv = kvol * 0.67
-        if path.lower().endswith((".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus")):
-            cb(92, "Encoding Khmer voice track...")
-            out = out_base + ".mp3"
-            ff("-i", wav, "-filter:a", f"volume={dv:.2f},alimiter=limit=0.95", "-b:a", "96k", out)
-            return out
-
-        cb(92, "Merging into video...")
-        out = out_base + ".mp4"
-        try:
-            if orig <= 0:
-                raise RuntimeError("no original audio wanted")
-            ff("-i", path, "-i", wav, "-filter_complex",
-               f"[0:a]volume={orig * 2}[o];[1:a]volume={dv:.2f}[d];"
-               f"[o][d]amix=inputs=2:duration=first:dropout_transition=0,alimiter=limit=0.95[a]",
-               "-map", "0:v:0", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", out)
-        except Exception:
-            ff("-i", path, "-i", wav, "-filter_complex", f"[1:a]volume={dv:.2f},alimiter=limit=0.95[a]",
-               "-map", "0:v:0", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-               "-shortest", out)
-        return out
+            for s in range(0, len(main), RATE * 60):
+                o.writeframes(np.clip(main[s:s + RATE * 60], -32768, 32767).astype(np.int16).tobytes())
+        os.replace(wavp + ".tmp", wavp)
     finally:
         shutil.rmtree(d, ignore_errors=True)
+        gc.collect()
 
 
-def do_dub(jid, path, subs, gender, orig, rate, kvol):
-    items = [{"start": float(s["start"]), "end": float(s["end"]),
-              "text": re.sub(r"\s+", " ", s.get("khmer", "")).strip(),
-              "voice": VOICES.get(s.get("gender") or gender, VOICES["female"])}
-             for s in subs if s.get("khmer", "").strip()]
-    out = dub_core(path, items, f"{WORK}/dubbed_{jid}", orig, rate, kvol, lambda p, m: prog(jid, p, m))
-    return {"file": os.path.basename(out)}
-
-
-@app.post("/api/dub")
-async def dub(video: str = Form(...), subs_json: str = Form(...),
-              gender: str = Form("female"), original_volume: float = Form(0.15),
-              speech_rate: int = Form(15), khmer_volume: float = Form(3.0)):
-    return run_job(do_dub, resolve(video), json.loads(subs_json), gender,
-                   max(0.0, min(1.0, original_volume)), max(-20, min(60, speech_rate)),
-                   max(1.0, min(6.0, khmer_volume)))
-
-
-@app.get("/api/download/{name}")
-def download(name: str):
-    p = os.path.join(WORK, os.path.basename(name))
-    if not os.path.isfile(p):
-        raise HTTPException(404, "file not found")
-    if p.endswith(".mp3"):
-        return FileResponse(p, media_type="audio/mpeg", filename="khmer_voice.mp3")
-    return FileResponse(p, media_type="video/mp4", filename="khmer_dubbed_movie.mp4")
-
-
-# ===================== BATCH (many movies from Drive) =====================
-BATCH = {"running": False, "stop": False, "total": 0, "index": 0, "current": "", "stage": "",
-         "progress": 0, "ok": [], "failed": {}, "log": []}
-
-
-class Stopped(Exception):
-    pass
-
-
-def blog(msg):
-    BATCH["log"].append(time.strftime("%H:%M:%S ") + msg)
-    del BATCH["log"][:-150]
-
-
-def bstage(stage, p=0):
-    BATCH["stage"], BATCH["progress"] = stage, round(p, 1)
-    blog(f"[{BATCH['current']}] {stage}")
-
-
-def bcheck():
-    if BATCH["stop"]:
-        raise Stopped()
-
-
-def srt_write(path, segs, texts):
-    out = [f"{i}\n{fmt(s['start'])} --> {fmt(s['end'])}\n{t}\n"
-           for i, (s, t) in enumerate(zip(segs, texts), 1)]
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(out))
-
-
-def srt_read(path):
-    txt = open(path, encoding="utf-8-sig").read().replace("\r", "").strip()
-    segs, texts = [], []
-    for b in re.split(r"\n{2,}", txt):
-        lines = b.split("\n")
-        k = next((i for i, l in enumerate(lines) if "-->" in l), None)
-        if k is None:
+def load_src_segs(WD):
+    segs = []
+    for p in sorted(glob.glob(f"{WD}/src_*.json")):
+        segs += jload(p, [])
+    segs.sort(key=lambda s: s[0])
+    clean = []
+    for s in segs:      # លុប hallucination ដែលស្ទួន
+        if len(clean) >= 2 and s[2] == clean[-1][2] == clean[-2][2]:
             continue
-        a, c = lines[k].split("-->")
-        segs.append({"start": sec(a), "end": sec(c)})
-        texts.append(" ".join(lines[k + 1:]).strip())
-    return segs, texts
+        clean.append(s)
+    return clean
 
 
-def process_movie(fname, cfg):
-    stem = os.path.splitext(fname)[0]
-    final = f"{OUT_DIR}/{stem}_km.mp4"
-    src_srt, km_srt, gj = (f"{OUT_DIR}/{stem}.src.srt", f"{OUT_DIR}/{stem}.km.srt",
-                           f"{OUT_DIR}/{stem}.gender.json")
-    local, wav = f"{TMP}/{fname}", f"{TMP}/{stem}.16k.wav"
+# ---------------- ONE MOVIE (resumable at every stage) ----------------
+def process(fname, cfg):
+    src = f"{SRC_DIR}/{fname}"
+    stem, ext = os.path.splitext(fname)
+    safe = safe_name(stem)
+    WD = f"{WORK_ROOT}/{safe}"
+    os.makedirs(WD, exist_ok=True)
+    wav = f"{LOCAL}/{safe}.16k.wav"
+    full = f"{LOCAL}/{safe}.dub.wav"
     try:
-        bstage("ចម្លងពី Drive")
-        shutil.copy(f"{SRC_DIR}/{fname}", local)
+        # 0. audio
+        setp("audio", 0, "ទាញសំឡេង")
+        if not os.path.exists(wav) or os.path.getsize(wav) == 0:
+            ff("-i", src, "-vn", "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wav + ".tmp.wav")
+            os.replace(wav + ".tmp.wav", wav)
+        dur = wav_duration(wav)
+        nwin = max(1, int(np.ceil(dur / WIN)))
+        blog(f"[{fname}] ប្រវែង {dur / 3600:.2f} ម៉ោង · {nwin} បំណែក")
         bcheck()
-        bstage("ទាញសំឡេង")
-        make_wav(local, wav)
-        bcheck()
+        ed = jload(f"{WD}/edit.json")          # អត្ថបទដែលអ្នកបានកែ (បើមាន) → រំលង Whisper + បកប្រែ
+        if not isinstance(ed, list) or not ed:
+            ed = None
+        if ed:
+            blog(f"[{fname}] ប្រើអត្ថបទដែលបានកែ ({len(ed)} ឃ្លា)")
 
-        # 1. transcript
-        if os.path.exists(src_srt):
-            segs, src_txt = srt_read(src_srt)
-            blog(f"[{stem}] transcript loaded ({len(segs)})")
-        else:
-            bstage("Whisper")
-            audio = load_audio(local, wav)
-            res = whisper_run(audio, cfg["lang"],
-                              lambda p, n: BATCH.update(progress=round(p, 1), stage=f"Whisper {n} ឃ្លា"))
+        # 1. Whisper (per 20-min window, saved to Drive)
+        meta = jload(f"{WD}/meta.json", {})
+        lang = None if cfg["lang"] == "auto" else cfg["lang"]
+        if lang is None and meta.get("lang"):
+            lang = meta["lang"]
+        for k in (range(nwin) if not ed else []):
+            setp("whisper", k / nwin, f"Whisper {k + 1}/{nwin}")
+            fk = f"{WD}/src_{k:03d}.json"
+            if os.path.exists(fk):
+                continue
+            bcheck()
+            audio = read_win(wav, k * WIN, min(dur, (k + 1) * WIN))
+            res, dl = whisper_win(audio, lang)
             del audio
+            if lang is None and len(res) >= 3:
+                lang = meta["lang"] = dl
+                jsave(f"{WD}/meta.json", meta)
+                blog(f"[{fname}] ភាសាដើម: {dl}")
+            jsave(fk, [[round(a + k * WIN, 2), round(b + k * WIN, 2), t] for a, b, t in res])
             gc.collect()
-            segs = [{"start": s["start"], "end": s["end"]} for s in res]
-            src_txt = [s["text"] for s in res]
-            srt_write(src_srt, segs, src_txt)
+        if ed:
+            segs = [[l["start"], l["end"], l["zh"]] for l in ed]
+        else:
+            segs = load_src_segs(WD)
+        n = len(segs)
+        if not n:
+            raise RuntimeError("រកមិនឃើញសំឡេងនិយាយក្នុងភាពយន្ត")
+        if any(s[2] for s in segs):
+            write_srt(f"{OUT_DIR}/{stem}.src.srt", segs, [s[2] for s in segs])
         bcheck()
 
-        # 2. translation
-        km = None
-        if os.path.exists(km_srt):
-            _, km = srt_read(km_srt)
-            if len(km) != len(segs):
-                km = None
-        if km is None:
-            bstage("បកប្រែខ្មែរ")
-            km = translate_texts(src_txt, lambda d, t: BATCH.update(
-                progress=round(d / t * 100, 1), stage=f"បកប្រែ {d}/{t}"))
-            srt_write(km_srt, segs, km)
+        # 2. translate (saved every few batches)
+        texts = [re.sub(r"\s+", " ", s[2]).strip() for s in segs]
+        km = jload(f"{WD}/km.json")
+        if not isinstance(km, list) or len(km) != n:
+            km = [None] * n
+        for i, t in enumerate(texts):
+            if not t:
+                km[i] = ""
+        if ed:
+            km = [l["km"] for l in ed]
+        tr = Translator()
+        for _ in range(0 if ed else 3):
+            pend = [i for i in range(n) if km[i] is None]
+            if not pend:
+                break
+            for j in range(0, len(pend), 40):
+                bcheck()
+                ids = pend[j:j + 40]
+                for i, r in zip(ids, tr.batch([texts[i] for i in ids])):
+                    if r is not None:
+                        km[i] = r
+                dn = sum(1 for x in km if x is not None)
+                setp("translate", dn / n, f"បកប្រែ {dn}/{n}")
+                if (j // 40) % 5 == 0:
+                    jsave(f"{WD}/km.json", km)
+            jsave(f"{WD}/km.json", km)
+        pend = [i for i in range(n) if km[i] is None]
+        if pend:
+            raise RuntimeError(f"បកប្រែមិនទាន់ចប់ {len(pend)} ឃ្លា (Google/Edge ដាក់កំហិត) — រង់ចាំបន្តិច ហើយចុចចាប់ផ្តើមម្តងទៀត វាបន្តពីកន្លែងដើម")
+        write_srt(f"{OUT_DIR}/{stem}.km.srt", segs, km)
         bcheck()
+        edg = [(l.get("g") or "") for l in ed] if ed else [""] * n
+        if cfg["review"] and not ed:
+            S["review"] = fname
+            RESUME.clear()
+            setp("translate", 1.0, "⏸ រង់ចាំអ្នកពិនិត្យអត្ថបទ → ចុច «បន្តបង្កើតសំឡេង»")
+            blog(f"[{fname}] ⏸ រង់ចាំពិនិត្យអត្ថបទ")
+            while not RESUME.wait(2):
+                bcheck()
+            S["review"] = ""
+            ed = jload(f"{WD}/edit.json")
+            if isinstance(ed, list) and ed:
+                segs = [[l["start"], l["end"], l["zh"]] for l in ed]
+                km = [l["km"] for l in ed]
+                edg = [(l.get("g") or "") for l in ed]
+                n = len(segs)
+                blog(f"[{fname}] ប្រើអត្ថបទដែលបានកែ ({n} ឃ្លា)")
 
-        # 3. gender
-        genders = []
+        # 3. male / female (+ small pitch difference between speakers)
+        f0s, genders, pitches = None, [None] * n, [0] * n
         if cfg["detect"]:
-            if os.path.exists(gj):
-                genders = json.load(open(gj))
-            else:
-                bstage("រកប្រុស/ស្រី")
-                audio = load_audio(local, wav)
-                genders = detect_genders(audio, [(s["start"], s["end"]) for s in segs],
-                                         lambda p: BATCH.update(progress=round(p, 1)))
-                del audio
-                gc.collect()
-                json.dump(genders, open(gj, "w"))
+            f0s = jload(f"{WD}/f0.json")
+            if not isinstance(f0s, list) or len(f0s) != n:
+                f0s = [None] * n
+                groups = {}
+                for i, s in enumerate(segs):
+                    groups.setdefault(int(s[0] // WIN), []).append(i)
+                for gi, (k, idx) in enumerate(sorted(groups.items())):
+                    setp("voices", gi / len(groups), f"រកប្រុស/ស្រី {gi + 1}/{len(groups)}")
+                    bcheck()
+                    audio = read_win(wav, k * WIN, min(dur, (k + 1) * WIN + 30))
+                    for i in idx:
+                        a = int((segs[i][0] - k * WIN) * 16000)
+                        b = min(int((segs[i][1] - k * WIN) * 16000), a + 4 * 16000, len(audio))
+                        f0s[i] = f0_of(audio[a:b]) if b - a > 1600 else None
+                    del audio
+                jsave(f"{WD}/f0.json", f0s)
+            genders = [None if f is None else ("male" if f < 165 else "female") for f in f0s]
+            for g in ("male", "female"):
+                idx = [i for i, x in enumerate(genders) if x == g]
+                if len(idx) >= 30:
+                    q1, q2 = np.percentile([f0s[i] for i in idx], [33, 67])
+                    for i in idx:
+                        pitches[i] = -8 if f0s[i] < q1 else (8 if f0s[i] > q2 else 0)
+        for i, g in enumerate(edg):
+            if g in VOICES:
+                genders[i] = g
         bcheck()
 
-        # 4. dubbing
-        bstage("Dubbing")
-        items = []
-        for i, (s, t) in enumerate(zip(segs, km)):
-            t = re.sub(r"\s+", " ", t).strip()
+        # 4. dubbing per window (each saved to Drive)
+        key = f"{cfg['gender']}{int(cfg['detect'])}r{cfg['rate']}"
+        by = {}
+        for i in range(n):
+            t = km[i].strip()
             if not t or t == ".":
                 continue
-            g = genders[i] if i < len(genders) and genders[i] else cfg["gender"]
-            items.append({"start": s["start"], "end": s["end"], "text": t, "voice": VOICES[g]})
-        out = dub_core(local, items, f"{TMP}/{stem}_km", cfg["orig"], cfg["rate"], cfg["kvol"],
-                       lambda p, m: BATCH.update(progress=round(p, 1), stage=m))
+            g = genders[i] or cfg["gender"]
+            by.setdefault(int(segs[i][0] // WIN), []).append(
+                {"start": segs[i][0], "end": segs[i][1], "text": t, "voice": VOICES[g], "pitch": pitches[i]})
+        for k in range(nwin):
+            setp("dub", k / nwin, f"សំឡេងខ្មែរ បំណែក {k + 1}/{nwin}")
+            wavp, carryp = f"{WD}/dub_{k:03d}_{key}.wav", f"{WD}/carry_{k:03d}_{key}.npy"
+            if os.path.exists(wavp) and os.path.exists(carryp):
+                continue
+            bcheck()
+            prev = f"{WD}/carry_{k - 1:03d}_{key}.npy"
+            carry = np.load(prev) if k > 0 and os.path.exists(prev) else None
+            items = sorted(by.get(k, []), key=lambda x: x["start"])
+            base_k = k / nwin
+            dub_chunk(k, items, wavp, carryp, carry, cfg["rate"],
+                      lambda c, b=base_k, m=len(items): setp("dub", b + (c / max(1, m)) / nwin,
+                                                              f"សំឡេងខ្មែរ {c}/{m} (បំណែក {k + 1}/{nwin})"))
+
+        # 5. merge
+        setp("merge", 0.05, "ផ្សំសំឡេង")
+        lst = f"{LOCAL}/{safe}.list.txt"
+        with open(lst, "w") as f:
+            for k in range(nwin):
+                f.write("file '" + f"{WD}/dub_{k:03d}_{key}.wav".replace("'", "'\\''") + "'\n")
+        ff("-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", full)
         bcheck()
-        bstage("ដាក់ចូល Drive", 95)
-        shutil.copy(out, final + ".part")
+        dv, orig = cfg["kvol"] * 0.67, cfg["orig"]
+
+        def mux(out):
+            try:
+                if orig <= 0:
+                    raise RuntimeError("no original audio")
+                ff("-i", src, "-i", full, "-filter_complex",
+                   f"[0:a:0]volume={orig * 2}[o];[1:a]volume={dv:.2f}[d];"
+                   f"[o][d]amix=inputs=2:duration=first:dropout_transition=0,alimiter=limit=0.95[a]",
+                   "-map", "0:v:0", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", out)
+            except Exception:
+                ff("-i", src, "-i", full, "-filter_complex", f"[1:a]volume={dv:.2f},alimiter=limit=0.95[a]",
+                   "-map", "0:v:0", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                   "-shortest", out)
+
+        setp("merge", 0.2, "ដាក់សំឡេងចូលវីដេអូ")
+        out = f"{LOCAL}/{safe}_km.mp4"
+        try:
+            mux(out)
+        except Exception:
+            if os.path.exists(out):
+                os.remove(out)
+            out = f"{LOCAL}/{safe}_km.mkv"
+            mux(out)
+        bcheck()
+        setp("merge", 0.7, "ចម្លងចូល Drive")
+        final = f"{OUT_DIR}/{stem}_km{os.path.splitext(out)[1]}"
+        shutil.copyfile(out, final + ".part")
         os.replace(final + ".part", final)
         os.remove(out)
-        blog(f"[{stem}] DONE -> {final}")
+        for p in glob.glob(f"{WD}/dub_*.wav") + glob.glob(f"{WD}/carry_*.npy"):
+            os.remove(p)
+        setp("merge", 1.0, "រួចរាល់")
+        blog(f"[{fname}] ✅ DONE -> {final}")
     finally:
-        for p in (local, wav, f"{TMP}/{stem}_km.mp4"):
+        for p in (wav, full, f"{LOCAL}/{safe}.list.txt"):
             if os.path.exists(p):
                 os.remove(p)
         gc.collect()
 
 
-def batch_worker(files, cfg):
-    os.makedirs(OUT_DIR, exist_ok=True)
-    BATCH.update(running=True, stop=False, total=len(files), index=0, ok=[], failed={})
+def worker(files, cfg):
+    S.update(running=True, stop=False, total=len(files), index=0, ok=[], failed={})
     try:
         for n, f in enumerate(files, 1):
-            if BATCH["stop"]:
+            if S["stop"]:
                 break
-            BATCH.update(index=n, current=f, progress=0, stage="")
-            stem = os.path.splitext(f)[0]
-            if os.path.exists(f"{OUT_DIR}/{stem}_km.mp4"):
-                blog(f"[{f}] រួចហើយ រំលង")
-                BATCH["ok"].append(f)
+            S.update(index=n, current=f, movie_pct=0)
+            old = done_path(f)
+            if old and not cfg["redo"]:
+                blog(f"[{f}] រួចហើយ — រំលង")
+                S["ok"].append(f)
                 continue
+            if old:
+                os.remove(old)
             try:
-                process_movie(f, cfg)
-                BATCH["ok"].append(f)
+                process(f, cfg)
+                S["ok"].append(f)
             except Stopped:
-                blog(f"[{f}] បានបញ្ឈប់")
+                blog(f"[{f}] បានបញ្ឈប់ (ចុចចាប់ផ្តើមម្តងទៀត វាបន្តពីកន្លែងដើម)")
                 break
             except Exception as e:
-                BATCH["failed"][f] = str(e)[:300]
+                S["failed"][f] = str(e)[:300]
                 blog(f"[{f}] ERROR: {e}")
                 traceback.print_exc()
     finally:
-        BATCH.update(running=False, stage="ចប់", current="")
+        S.update(running=False, stage="ចប់", stage_key="", current="", review="", stop=False)
         blog("=== ចប់ ===")
 
 
-@app.get("/api/drive_movies")
-def drive_movies():
-    if not os.path.isdir(SRC_DIR):
-        return {"mounted": False, "files": []}
-    out = []
-    for f in sorted(os.listdir(SRC_DIR)):
-        if f.lower().endswith(VIDEO_EXT):
-            stem = os.path.splitext(f)[0]
-            o = f"{stem}_km.mp4"
-            out.append({"name": f, "mb": round(os.path.getsize(f"{SRC_DIR}/{f}") / 1e6),
-                        "done": os.path.exists(f"{OUT_DIR}/{o}"), "out": o})
-    return {"mounted": True, "files": out}
-
-
-@app.post("/api/batch_start")
-async def batch_start(files_json: str = Form(...), lang: str = Form("auto"), gender: str = Form("female"),
-                      detect: int = Form(1), speech_rate: int = Form(15), khmer_volume: float = Form(3.0),
-                      original_volume: float = Form(0.15)):
-    if BATCH["running"]:
-        raise HTTPException(400, "Batch កំពុងដំណើរការ")
-    if not os.path.isdir(SRC_DIR):
-        raise HTTPException(400, "Drive មិនទាន់ mount ឬគ្មានថត movies (run Cell 3)")
-    files = [f for f in json.loads(files_json) if os.path.isfile(f"{SRC_DIR}/{os.path.basename(f)}")]
-    files = [os.path.basename(f) for f in files]
-    if not files:
-        raise HTTPException(400, "មិនបានជ្រើសភាពយន្ត")
-    cfg = {"lang": lang if lang in ("auto", "en", "zh") else "auto",
-           "gender": gender if gender in VOICES else "female", "detect": bool(detect),
-           "rate": max(0, min(50, speech_rate)), "kvol": max(1.0, min(6.0, khmer_volume)),
-           "orig": max(0.0, min(1.0, original_volume))}
-    BATCH["log"] = []
-    threading.Thread(target=batch_worker, args=(files, cfg), daemon=True).start()
-    return {"started": len(files)}
-
-
-@app.post("/api/batch_stop")
-async def batch_stop():
-    BATCH["stop"] = True
-    blog("សុំបញ្ឈប់... (បញ្ឈប់ពេលចប់ដំណាក់កាលបច្ចុប្បន្ន)")
+# ---------------- API ----------------
+@app.get("/api/health")
+def health():
     return {"ok": True}
 
 
-@app.get("/api/batch_status")
-def batch_status():
-    return BATCH
+@app.get("/api/status")
+def status():
+    return S
 
 
-@app.get("/api/batch_file/{name}")
-def batch_file(name: str):
+@app.get("/api/files")
+def files():
+    out = []
+    for f in sorted(os.listdir(SRC_DIR)):
+        if not f.lower().endswith(VIDEO_EXT):
+            continue
+        try:
+            mb = round(os.path.getsize(f"{SRC_DIR}/{f}") / 1e6)
+        except OSError:
+            continue    # shortcut ខូច / Drive មិនទាន់ sync — រំលង
+        stem = os.path.splitext(f)[0]
+        dp = done_path(f)
+        out.append({"name": f, "mb": mb,
+                    "done": bool(dp), "out": os.path.basename(dp) if dp else "",
+                    "partial": (not dp) and os.path.isdir(f"{WORK_ROOT}/{safe_name(stem)}"),
+                    "srt": os.path.exists(f"{OUT_DIR}/{stem}.km.srt")})
+    return {"files": out}
+
+
+@app.post("/api/start")
+async def start(files_json: str = Form(...), lang: str = Form("auto"), gender: str = Form("female"),
+                detect: int = Form(1), speech_rate: int = Form(15), khmer_volume: float = Form(3.0),
+                original_volume: float = Form(0.15), redo: int = Form(0), review: int = Form(1)):
+    if S["running"]:
+        raise HTTPException(400, "កំពុងដំណើរការរួចហើយ")
+    names = [os.path.basename(f) for f in json.loads(files_json)]
+    names = [f for f in names if os.path.isfile(f"{SRC_DIR}/{f}")]
+    if not names:
+        raise HTTPException(400, "រកមិនឃើញភាពយន្តក្នុងថត movies")
+    cfg = {"lang": lang if re.fullmatch(r"auto|[a-z]{2,3}", lang or "") else "auto",
+           "gender": gender if gender in VOICES else "female", "detect": bool(detect),
+           "rate": max(-20, min(50, speech_rate)), "kvol": max(1.0, min(6.0, khmer_volume)),
+           "orig": max(0.0, min(1.0, original_volume)), "redo": bool(redo), "review": bool(review)}
+    S["log"] = []
+    threading.Thread(target=worker, args=(names, cfg), daemon=True).start()
+    return {"started": len(names)}
+
+
+@app.post("/api/stop")
+async def stop():
+    S["stop"] = True
+    blog("សុំបញ្ឈប់... (ឈប់ពេលចប់ជំហានបច្ចុប្បន្ន)")
+    return {"ok": True}
+
+
+# ---- text editor: view / edit / save lines ----
+def _wd(name):
+    return f"{WORK_ROOT}/{safe_name(os.path.splitext(os.path.basename(name))[0])}"
+
+
+@app.get("/api/lines")
+def get_lines(name: str, tail: int = 0):
+    WD = _wd(name)
+    ed = jload(f"{WD}/edit.json")
+    if isinstance(ed, list) and ed:
+        lines, edited = ed, True
+    else:
+        segs = load_src_segs(WD)
+        km = jload(f"{WD}/km.json")
+        if not isinstance(km, list) or len(km) != len(segs):
+            km = [None] * len(segs)
+        lines = [{"start": x[0], "end": x[1], "zh": x[2], "km": km[i] or "", "g": ""} for i, x in enumerate(segs)]
+        edited = False
+    total = len(lines)
+    if tail > 0:
+        lines = lines[-tail:]
+    return {"total": total, "edited": edited, "lines": lines}
+
+
+@app.post("/api/save_lines")
+async def save_lines(name: str = Form(...), lines_json: str = Form(...)):
+    if S["running"] and not S["review"]:
+        raise HTTPException(400, "កំពុងដំណើរការ — រង់ចាំចប់ ឬចុចបញ្ឈប់ជាមុន ទើបរក្សាទុកបាន")
+    lines = []
+    for l in json.loads(lines_json):
+        a, b = float(l["start"]), float(l["end"])
+        if b <= a:
+            b = a + 0.5
+        lines.append({"start": round(a, 2), "end": round(b, 2), "zh": str(l.get("zh", "")),
+                      "km": str(l.get("km", "")), "g": l.get("g") if l.get("g") in VOICES else ""})
+    if not lines:
+        raise HTTPException(400, "គ្មានបន្ទាត់")
+    lines.sort(key=lambda x: x["start"])
+    WD = _wd(name)
+    os.makedirs(WD, exist_ok=True)
+    jsave(f"{WD}/edit.json", lines)
+    for p in glob.glob(f"{WD}/dub_*.wav") + glob.glob(f"{WD}/carry_*.npy") + [f"{WD}/f0.json"]:
+        if os.path.exists(p):
+            os.remove(p)
+    stem = os.path.splitext(os.path.basename(name))[0]
+    tm = [[x["start"], x["end"]] for x in lines]
+    write_srt(f"{OUT_DIR}/{stem}.src.srt", tm, [x["zh"] for x in lines])
+    write_srt(f"{OUT_DIR}/{stem}.km.srt", tm, [x["km"] for x in lines])
+    return {"saved": len(lines)}
+
+
+def _sec(t):
+    m = re.match(r"\s*(\d+):(\d+):(\d+)[,.](\d+)", t)
+    return int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3]) + float("0." + m[4]) if m else 0.0
+
+
+@app.post("/api/import_srt")
+async def import_srt(name: str = Form(...), srt: UploadFile = File(...)):
+    """នាំចូល .srt ខ្មែរដែលមានស្រាប់ → រំលង Whisper + បកប្រែ ទៅ dubbing ភ្លាម"""
+    if S["running"] and not S["review"]:
+        raise HTTPException(400, "កំពុងដំណើរការ — ចុចបញ្ឈប់ជាមុន ទើបនាំចូលបាន")
+    if not os.path.isfile(f"{SRC_DIR}/{os.path.basename(name)}"):
+        raise HTTPException(404, "រកមិនឃើញភាពយន្តនេះក្នុងថត movies")
+    txt = (await srt.read()).decode("utf-8-sig", errors="replace").replace("\r", "")
+    rows, cur = [], None
+    ls = txt.split("\n")
+    TS = r"\d{1,2}:\d{2}:\d{2}[,.]\d{3}"
+    for i, line in enumerate(ls):
+        ts = re.findall(TS, line)
+        if "-->" in line and len(ts) >= 2:         # ទ្រាំទ្រ time line ដែលខូច/ស្ទួន
+            cur = [_sec(ts[0]), _sec(ts[1]), []]
+            rows.append(cur)
+            rest = re.sub(TS + r"|-->", "", line).strip()
+            if rest:
+                cur[2].append(rest)
+        elif cur is not None:
+            t = line.strip()
+            if not t or (re.fullmatch(r"\d+", t) and i + 1 < len(ls) and "-->" in ls[i + 1]):
+                continue                            # បន្ទាត់ទទេ ឬលេខរៀង
+            cur[2].append(t)
+    out = []
+    for st, en, parts in rows:
+        t = " ".join(parts)
+        t = re.sub(r"<[^>]+>", "", t).replace("\u200b", "").replace("\ufeff", "")
+        t = re.sub(r"\s+", " ", t).strip()
+        if en <= st:
+            en = st + 0.5
+        out.append((st, en, t))
+    rows = out
+    if not rows:
+        raise HTTPException(400, "ឯកសារ .srt មិនមានបន្ទាត់ត្រឹមត្រូវ")
+    rows.sort(key=lambda r: r[0])
+    WD = _wd(name)
+    os.makedirs(WD, exist_ok=True)
+    old = load_src_segs(WD)
+    keep_zh = len(old) == len(rows)          # បើចំនួនស្មើគ្នា រក្សាអត្ថបទដើម
+    lines = [{"start": round(a, 2), "end": round(b, 2), "zh": old[i][2] if keep_zh else "", "km": t, "g": ""}
+             for i, (a, b, t) in enumerate(rows)]
+    jsave(f"{WD}/edit.json", lines)
+    for p in glob.glob(f"{WD}/dub_*.wav") + glob.glob(f"{WD}/carry_*.npy") + [f"{WD}/f0.json"]:
+        if os.path.exists(p):
+            os.remove(p)
+    stem = os.path.splitext(os.path.basename(name))[0]
+    write_srt(f"{OUT_DIR}/{stem}.km.srt", [[x["start"], x["end"]] for x in lines], [x["km"] for x in lines])
+    return {"imported": len(lines), "last": rows[-1][1]}
+
+
+@app.post("/api/resume")
+async def resume():
+    RESUME.set()
+    return {"ok": True}
+
+
+JOBS = {}
+
+
+@app.post("/api/translate")
+async def translate(texts_json: str = Form(...)):
+    texts = [re.sub(r"\s+", " ", str(t)).strip() for t in json.loads(texts_json)]
+    jid = uuid.uuid4().hex[:8]
+    JOBS[jid] = {"status": "running", "progress": 0, "result": None, "message": ""}
+
+    def work():
+        try:
+            tr, out = Translator(), []
+            for j in range(0, len(texts), 40):
+                part = texts[j:j + 40]
+                res = tr.batch([t or "." for t in part])
+                out += [(r or "") if t else "" for r, t in zip(res, part)]
+                JOBS[jid]["progress"] = round(len(out) / max(1, len(texts)) * 100, 1)
+            JOBS[jid].update(status="done", result=out)
+        except Exception as e:
+            JOBS[jid].update(status="error", message=str(e))
+    threading.Thread(target=work, daemon=True).start()
+    return {"job_id": jid}
+
+
+@app.get("/api/job/{jid}")
+def job(jid: str):
+    return JOBS.get(jid, {"status": "error", "message": "not found"})
+
+
+# ---- upload straight to Drive (big files, chunked) ----
+UPJ = {}
+
+
+def _sid(s):
+    return re.sub(r"[^a-zA-Z0-9]", "", s)[:40] or "x"
+
+
+@app.post("/api/upload_chunk")
+async def upload_chunk(file: UploadFile = File(...), upload_id: str = Form(...), offset: int = Form(...)):
+    p = f"{UP}/{_sid(upload_id)}.part"
+    with open(p, "r+b" if os.path.exists(p) else "wb") as o:
+        o.seek(int(offset))
+        while True:
+            c = await file.read(8 * 1024 * 1024)
+            if not c:
+                break
+            o.write(c)
+    return {"ok": True}
+
+
+def _move(jid, src, dst):
+    try:
+        shutil.copyfile(src, dst + ".part")
+        os.replace(dst + ".part", dst)
+        os.remove(src)
+        UPJ[jid] = {"state": "done", "name": os.path.basename(dst)}
+    except Exception as e:
+        UPJ[jid] = {"state": "error", "msg": str(e)}
+
+
+@app.post("/api/upload_done")
+async def upload_done(upload_id: str = Form(...), filename: str = Form(...), size: int = Form(...)):
+    p = f"{UP}/{_sid(upload_id)}.part"
+    if not os.path.exists(p) or os.path.getsize(p) != int(size):
+        raise HTTPException(400, "ឯកសារមិនគ្រប់ សូម upload ម្តងទៀត")
+    name = re.sub(r"[^\w.\-() ]", "_", os.path.basename(filename)) or "movie.mp4"
+    if not name.lower().endswith(VIDEO_EXT):
+        name += ".mp4"
+    dst = f"{SRC_DIR}/{name}"
+    if os.path.exists(dst):
+        stem, e = os.path.splitext(name)
+        dst = f"{SRC_DIR}/{stem}_{uuid.uuid4().hex[:4]}{e}"
+    jid = uuid.uuid4().hex[:8]
+    UPJ[jid] = {"state": "moving"}
+    threading.Thread(target=_move, args=(jid, p, dst), daemon=True).start()
+    return {"job": jid}
+
+
+@app.get("/api/upload_status/{jid}")
+def upload_status(jid: str):
+    return UPJ.get(jid, {"state": "error", "msg": "not found"})
+
+
+@app.get("/api/download/{name}")
+def download(name: str):
     p = os.path.join(OUT_DIR, os.path.basename(name))
     if not os.path.isfile(p):
         raise HTTPException(404, "file not found")
-    return FileResponse(p, media_type="video/mp4", filename=os.path.basename(p))
+    mt = "video/mp4" if p.endswith(".mp4") else ("video/x-matroska" if p.endswith(".mkv") else "text/plain")
+    return FileResponse(p, media_type=mt, filename=os.path.basename(p))
 
 
-# ---------- start server + Cloudflare tunnel (no token) ----------
+# ---------------- start server + Cloudflare tunnel ----------------
 _s = socket.socket()
 _s.bind(("127.0.0.1", 0))
 PORT = _s.getsockname()[1]
@@ -691,16 +892,11 @@ for line in proc.stdout:
         break
     if time.time() - t0 > 90:
         break
+threading.Thread(target=lambda: [None for _ in proc.stdout], daemon=True).start()
 
-
-def _drain():
-    for _ in proc.stdout:
-        pass
-
-
-threading.Thread(target=_drain, daemon=True).start()
-
-print("=" * 50)
+print("=" * 54)
 print("BACKEND URL:", url)
-print("Paste this URL into the web page.")
-print("=" * 50)
+print("ចម្លង URL នេះទៅដាក់ក្នុងគេហទំព័រ។ កុំបិទ cell នេះ និង tab នេះ ពេលកំពុងដំណើរការ។")
+print("=" * 54)
+while True:           # ទុក cell ឱ្យដើរជានិច្ច ដើម្បីកុំឱ្យ Colab ដាច់ដោយអសកម្ម
+    time.sleep(30)
